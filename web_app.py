@@ -1,30 +1,34 @@
 #!/usr/bin/env python3
 """
-Manuscript Humanizer — Web Edition
-Carbon-copy web UI of the Windows desktop app (v4.04+).
-All working modes, tabs, dual-model, AI Scanner, and humanizer settings.
+Manuscript Humanizer — Web Edition (Render / Streamlit)
+Full feature parity with the Windows desktop app + user accounts.
 Run:  streamlit run web_app.py
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
+import json
 import os
+import secrets
 import sys
 import tempfile
 import traceback
+import types
+from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
 
 # ---------------------------------------------------------------------------
-# Path / import desktop backend
+# Path / headless stubs / backend
 # ---------------------------------------------------------------------------
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-# Load .env if present
 _env = APP_DIR / ".env"
 if _env.is_file():
     for line in _env.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -32,14 +36,9 @@ if _env.is_file():
             k, _, v = line.partition("=")
             os.environ.setdefault(k.strip(), v.strip())
 
-# ---------------------------------------------------------------------------
-# Headless stubs — customtkinter/tkinter are desktop-only and are NOT installed
-# on Render. Stub them before importing manuscript_humanizer so the shared
-# backend loads cleanly for Streamlit.
-# ---------------------------------------------------------------------------
-def _install_gui_stubs():
-    import types
 
+def _install_gui_stubs():
+    """customtkinter is desktop-only; stub it so the shared backend imports on Render."""
     if "customtkinter" not in sys.modules:
         try:
             import customtkinter  # noqa: F401
@@ -80,17 +79,12 @@ def _install_gui_stubs():
                 def bind(self, *a, **k):
                     return None
 
-            ctk.CTk = _Dummy
-            ctk.CTkFrame = _Dummy
-            ctk.CTkLabel = _Dummy
-            ctk.CTkButton = _Dummy
-            ctk.CTkEntry = _Dummy
-            ctk.CTkTextbox = _Dummy
-            ctk.CTkOptionMenu = _Dummy
-            ctk.CTkCheckBox = _Dummy
-            ctk.CTkRadioButton = _Dummy
-            ctk.CTkScrollableFrame = _Dummy
-            ctk.CTkTabview = _Dummy
+            for name in (
+                "CTk", "CTkFrame", "CTkLabel", "CTkButton", "CTkEntry", "CTkTextbox",
+                "CTkOptionMenu", "CTkCheckBox", "CTkRadioButton", "CTkScrollableFrame",
+                "CTkTabview", "CTkSlider", "CTkProgressBar", "CTkSwitch",
+            ):
+                setattr(ctk, name, _Dummy)
             ctk.CTkFont = lambda *a, **k: None
             ctk.StringVar = lambda *a, **k: types.SimpleNamespace(get=lambda: "", set=lambda *a, **k: None)
             ctk.BooleanVar = lambda *a, **k: types.SimpleNamespace(get=lambda: False, set=lambda *a, **k: None)
@@ -115,8 +109,6 @@ def _install_gui_stubs():
                 showwarning=lambda *a, **k: None,
                 askyesno=lambda *a, **k: False,
             )
-            tk.StringVar = lambda *a, **k: types.SimpleNamespace(get=lambda: "", set=lambda *a, **k: None)
-            tk.BooleanVar = lambda *a, **k: types.SimpleNamespace(get=lambda: False, set=lambda *a, **k: None)
             sys.modules["tkinter"] = tk
             sys.modules["tkinter.filedialog"] = tk.filedialog
             sys.modules["tkinter.messagebox"] = tk.messagebox
@@ -138,7 +130,7 @@ except ImportError:
     OpenAI = None
 
 # ---------------------------------------------------------------------------
-# Page config + dark theme (match desktop)
+# Page config + theme
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="Manuscript Humanizer & Rebuilder",
@@ -153,18 +145,26 @@ st.markdown(
     .stApp { background-color: #0d1117; color: #e6edf3; }
     [data-testid="stSidebar"] { background-color: #161b22; border-right: 1px solid #30363d; }
     h1, h2, h3, h4 { color: #e6edf3 !important; }
-    .stTextArea textarea, .stTextInput input, .stSelectbox div[data-baseweb] {
+    .stTextArea textarea, .stTextInput input {
         background-color: #21262d !important; color: #e6edf3 !important;
         border: 1px solid #30363d !important;
     }
-    div[data-testid="stMetricValue"] { color: #e6edf3; }
-    .block-container { padding-top: 1.2rem; }
+    .block-container { padding-top: 1rem; max-width: 1400px; }
     .mh-banner {
-        background: #161b22; border: 1px solid #30363d; border-radius: 10px;
-        padding: 1rem 1.25rem; margin-bottom: 1rem;
+        background: linear-gradient(135deg, #161b22 0%, #1c2333 100%);
+        border: 1px solid #30363d; border-radius: 12px;
+        padding: 1.25rem 1.5rem; margin-bottom: 1rem;
     }
-    .mh-kicker { color: #238636; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; }
-    .mh-footer { color: #8b949e; font-size: 0.8rem; margin-top: 2rem; text-align: center; }
+    .mh-kicker { color: #238636; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; }
+    .mh-card {
+        background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+        padding: 1rem 1.1rem; margin-bottom: 0.75rem; min-height: 110px;
+    }
+    .mh-card h4 { margin: 0 0 0.35rem 0; color: #e6edf3; font-size: 0.95rem; }
+    .mh-card p { margin: 0; color: #8b949e; font-size: 0.82rem; line-height: 1.4; }
+    .mh-footer { color: #8b949e; font-size: 0.78rem; margin-top: 2rem; text-align: center; }
+    .mh-stat { color: #58a6ff; font-weight: 600; }
+    div[data-testid="stTabs"] button { font-size: 0.82rem; }
 </style>
 """,
     unsafe_allow_html=True,
@@ -174,7 +174,305 @@ APP_VERSION = getattr(mh, "APP_VERSION", "4.04.0")
 APP_NAME = getattr(mh, "APP_NAME", "Manuscript Humanizer & Rebuilder")
 
 # ---------------------------------------------------------------------------
-# Session state defaults
+# User accounts (JSON store — portable on Render disk / local)
+# ---------------------------------------------------------------------------
+USERS_FILE = Path(os.environ.get("MH_USERS_FILE", str(APP_DIR / "web_users.json")))
+AUTH_SECRET = os.environ.get("MH_AUTH_SECRET", "mh-web-auth-change-me-2026")
+
+# ---------------------------------------------------------------------------
+# Subscriptions (web monetisation — replaces offline licence keys)
+# ---------------------------------------------------------------------------
+# Env vars (set in Render dashboard — never commit live secrets):
+#   PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY
+#   STRIPE_SECRET_KEY, STRIPE_PRICE_ID_PRO, STRIPE_PRICE_ID_INST
+#   MH_PAYSTACK_PRO_LINK, MH_PAYSTACK_INST_LINK   (optional fixed payment links)
+#   MH_STRIPE_PRO_LINK, MH_STRIPE_INST_LINK
+#   MH_TRIAL_DAYS (default 14)
+TRIAL_DAYS_WEB = int(os.environ.get("MH_TRIAL_DAYS", "14"))
+
+SUBSCRIPTION_PLANS = {
+    "trial": {
+        "label": "Free trial",
+        "price": "Free",
+        "days": TRIAL_DAYS_WEB,
+        "modes": "all",
+        "desc": f"{TRIAL_DAYS_WEB}-day full access after signup",
+    },
+    "pro": {
+        "label": "Pro",
+        "price": "From ₦15,000 / $12 per month",
+        "days": 30,
+        "modes": "all",
+        "desc": "Individual researchers — all modes, dual-model, exports",
+    },
+    "institutional": {
+        "label": "Institutional",
+        "price": "Custom / yearly",
+        "days": 365,
+        "modes": "all",
+        "desc": "Departments & libraries — multi-seat, priority support",
+    },
+    "admin": {
+        "label": "Admin",
+        "price": "—",
+        "days": None,
+        "modes": "all",
+        "desc": "Operator account",
+    },
+}
+
+
+def _parse_iso(s: str):
+    if not s:
+        return None
+    try:
+        s = s.replace("Z", "+00:00") if s.endswith("Z") else s
+        dt = datetime.fromisoformat(s.replace("Z", ""))
+        if getattr(dt, "tzinfo", None) is not None:
+            dt = dt.replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
+
+
+def _user_entitlement(rec: dict) -> dict:
+    """
+    Returns status dict:
+      status: active | trial | expired | admin
+      plan, message, days_left, can_run
+    """
+    if not rec:
+        return {"status": "expired", "plan": "none", "message": "No account", "days_left": 0, "can_run": False}
+    role = (rec.get("role") or "user").lower()
+    if role == "admin":
+        return {
+            "status": "admin",
+            "plan": "admin",
+            "message": "Admin — full access",
+            "days_left": None,
+            "can_run": True,
+        }
+    plan = (rec.get("plan") or "trial").lower()
+    now = datetime.utcnow()
+    # Explicit paid expiry wins
+    exp = _parse_iso(rec.get("subscription_expires") or "")
+    if plan in ("pro", "institutional") and exp:
+        if exp > now:
+            days_left = max(0, (exp - now).days)
+            return {
+                "status": "active",
+                "plan": plan,
+                "message": f"{SUBSCRIPTION_PLANS.get(plan, {}).get('label', plan)} active — {days_left} day(s) left (ends {exp.strftime('%Y-%m-%d')})",
+                "days_left": days_left,
+                "can_run": True,
+            }
+        return {
+            "status": "expired",
+            "plan": plan,
+            "message": f"Subscription ended {exp.strftime('%Y-%m-%d')}. Renew under Billing.",
+            "days_left": 0,
+            "can_run": False,
+        }
+    # Trial from account created date
+    created = _parse_iso(rec.get("created") or "") or now
+    trial_end = created + __import__("datetime").timedelta(days=TRIAL_DAYS_WEB)
+    # Allow override trial_ends field
+    te = _parse_iso(rec.get("trial_ends") or "")
+    if te:
+        trial_end = te
+    if now <= trial_end:
+        days_left = max(0, (trial_end - now).days)
+        hours_left = max(0, int((trial_end - now).total_seconds() // 3600))
+        return {
+            "status": "trial",
+            "plan": "trial",
+            "message": f"Trial active — {days_left} day(s) / ~{hours_left}h left (ends {trial_end.strftime('%Y-%m-%d')})",
+            "days_left": days_left,
+            "can_run": True,
+            "trial_ends": trial_end.strftime("%Y-%m-%d"),
+        }
+    return {
+        "status": "expired",
+        "plan": "trial",
+        "message": f"Trial ended {trial_end.strftime('%Y-%m-%d')}. Choose Pro or Institutional under Billing to continue.",
+        "days_left": 0,
+        "can_run": False,
+        "trial_ends": trial_end.strftime("%Y-%m-%d"),
+    }
+
+
+def _activate_subscription(username: str, plan: str, days: int = None, note: str = "") -> bool:
+    users = _load_users()
+    rec = users.get(username)
+    if not rec:
+        return False
+    plan = (plan or "pro").lower()
+    days = days if days is not None else SUBSCRIPTION_PLANS.get(plan, {}).get("days") or 30
+    now = datetime.utcnow()
+    # Stack from current expiry if still active
+    exp_existing = _parse_iso(rec.get("subscription_expires") or "")
+    start = exp_existing if exp_existing and exp_existing > now else now
+    new_exp = start + __import__("datetime").timedelta(days=int(days))
+    rec["plan"] = plan
+    rec["subscription_expires"] = new_exp.strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec["subscription_note"] = (note or "")[:200]
+    rec["subscription_activated"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    users[username] = rec
+    _save_users(users)
+    return True
+
+
+def _payment_links() -> dict:
+    """Public payment URLs (Paystack/Stripe Payment Links work well with Streamlit)."""
+    return {
+        "paystack_pro": os.environ.get("MH_PAYSTACK_PRO_LINK", "").strip(),
+        "paystack_inst": os.environ.get("MH_PAYSTACK_INST_LINK", "").strip(),
+        "stripe_pro": os.environ.get("MH_STRIPE_PRO_LINK", "").strip(),
+        "stripe_inst": os.environ.get("MH_STRIPE_INST_LINK", "").strip(),
+        "contact_email": os.environ.get("MH_BILLING_EMAIL", "barkingwoodintegratedltd@gmail.com"),
+        "contact_phone": os.environ.get("MH_BILLING_PHONE", "+2347086394285"),
+    }
+
+
+def _refresh_session_user():
+    """Reload plan fields into session user from disk."""
+    u = st.session_state.get("user") or {}
+    uname = u.get("username")
+    if not uname:
+        return
+    users = _load_users()
+    rec = users.get(uname) or {}
+    ent = _user_entitlement(rec)
+    st.session_state.user = {
+        "username": uname,
+        "name": rec.get("name") or u.get("name"),
+        "email": rec.get("email") or u.get("email"),
+        "role": rec.get("role", "user"),
+        "plan": ent.get("plan"),
+        "entitlement": ent,
+    }
+
+
+
+def _hash_password(password: str, salt: str = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${digest.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, dig = stored.split("$", 1)
+        check = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+        return hmac.compare_digest(check, dig)
+    except Exception:
+        return False
+
+
+def _load_users() -> dict:
+    if not USERS_FILE.is_file():
+        # seed admin on first run — change password after login
+        seed = {
+            "admin": {
+                "password": _hash_password("admin123"),
+                "name": "Administrator",
+                "email": "admin@local",
+                "created": datetime.utcnow().isoformat() + "Z",
+                "role": "admin",
+                "plan": "admin",
+            }
+        }
+        USERS_FILE.write_text(json.dumps(seed, indent=2), encoding="utf-8")
+        return seed
+    try:
+        return json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_users(users: dict):
+    USERS_FILE.write_text(json.dumps(users, indent=2), encoding="utf-8")
+
+
+def _require_login():
+    if st.session_state.get("user"):
+        return True
+
+    st.markdown(
+        f"""
+<div class="mh-banner">
+  <div class="mh-kicker">MANUSCRIPT HUMANIZER · WEB</div>
+  <h2 style="margin:0.3rem 0;">Sign in</h2>
+  <p style="color:#8b949e;margin:0;">Create an account or log in to use all academic writing tools.</p>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    tab_login, tab_register = st.tabs(["Log in", "Create account"])
+    users = _load_users()
+
+    with tab_login:
+        with st.form("login_form"):
+            u = st.text_input("Username")
+            p = st.text_input("Password", type="password")
+            ok = st.form_submit_button("Log in", type="primary")
+        if ok:
+            rec = users.get((u or "").strip().lower())
+            if rec and _verify_password(p or "", rec.get("password", "")):
+                uname = (u or "").strip().lower()
+                ent = _user_entitlement(rec)
+                st.session_state.user = {
+                    "username": uname,
+                    "name": rec.get("name") or u,
+                    "email": rec.get("email", ""),
+                    "role": rec.get("role", "user"),
+                    "plan": ent.get("plan"),
+                    "entitlement": ent,
+                }
+                st.success("Logged in.")
+                st.rerun()
+            else:
+                st.error("Invalid username or password.")
+        st.caption("Default admin (change after first login): username `admin` · password `admin123`")
+
+    with tab_register:
+        with st.form("reg_form"):
+            name = st.text_input("Full name")
+            email = st.text_input("Email")
+            u2 = st.text_input("Username (new)")
+            p2 = st.text_input("Password (min 6 chars)", type="password")
+            p3 = st.text_input("Confirm password", type="password")
+            reg = st.form_submit_button("Create account")
+        if reg:
+            uname = (u2 or "").strip().lower()
+            if not uname or len(uname) < 3:
+                st.error("Username must be at least 3 characters.")
+            elif uname in users:
+                st.error("Username already taken.")
+            elif len(p2 or "") < 6:
+                st.error("Password must be at least 6 characters.")
+            elif p2 != p3:
+                st.error("Passwords do not match.")
+            else:
+                created = datetime.utcnow().isoformat() + "Z"
+                trial_end = (datetime.utcnow() + __import__("datetime").timedelta(days=TRIAL_DAYS_WEB)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                users[uname] = {
+                    "password": _hash_password(p2),
+                    "name": (name or uname).strip(),
+                    "email": (email or "").strip(),
+                    "created": created,
+                    "role": "user",
+                    "plan": "trial",
+                    "trial_ends": trial_end,
+                }
+                _save_users(users)
+                st.success("Account created. Switch to Log in.")
+    st.stop()
+
+
+# ---------------------------------------------------------------------------
+# Session state
 # ---------------------------------------------------------------------------
 def _init_state():
     defaults = {
@@ -186,8 +484,16 @@ def _init_state():
         "reviews_text": "",
         "ai_scan_report": "",
         "found_papers_report": "",
-        "last_mode": "Manuscript",
         "processing_log": "",
+        "active_page": "Home",
+        "enhance_notes": "",
+        "para_notes": "",
+        "prop_notes": "",
+        "essay_notes": "",
+        "rp_notes": "",
+        "thesis_notes": "",
+        "thesis_expand_notes": "",
+        "fp_notes": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -195,9 +501,11 @@ def _init_state():
 
 
 _init_state()
+_require_login()
+_refresh_session_user()
 
 # ---------------------------------------------------------------------------
-# Helpers — clients & LLM
+# LLM helpers
 # ---------------------------------------------------------------------------
 def _make_client(api_key: str, base_url: str, provider: str = ""):
     if OpenAI is None:
@@ -212,29 +520,19 @@ def _make_client(api_key: str, base_url: str, provider: str = ""):
 
 
 def _chat(client, model: str, system: str, user, temperature: float = 0.42, max_tokens: int = 32000) -> str:
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
     resp = client.chat.completions.create(
         model=model or mh.DEFAULT_MODEL,
-        messages=messages,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
         temperature=temperature,
         max_tokens=max_tokens,
     )
     return (resp.choices[0].message.content or "").strip()
 
 
-def _dual_chat(
-    primary_client,
-    primary_model: str,
-    system: str,
-    user,
-    dual_mode: str,
-    sec_client,
-    sec_model: str,
-    temperature: float = 0.42,
-) -> str:
+def _dual_chat(primary_client, primary_model, system, user, dual_mode, sec_client, sec_model, temperature=0.42):
     primary = _chat(primary_client, primary_model, system, user, temperature=temperature)
     if dual_mode == "Primary only" or sec_client is None:
         return primary
@@ -250,16 +548,11 @@ def _dual_chat(
         return improved or primary
     if dual_mode == "Show both":
         second = _chat(sec_client, sec_model, system, user, temperature=temperature)
-        return (
-            "=== PRIMARY MODEL ===\n\n"
-            + primary
-            + "\n\n=== SECOND MODEL ===\n\n"
-            + second
-        )
+        return "=== PRIMARY MODEL ===\n\n" + primary + "\n\n=== SECOND MODEL ===\n\n" + second
     return primary
 
 
-def _apply_humanizer(text: str, client=None, model: str = None, level: str = "Moderate", enable_refine: bool = True, n_passes: int = 3) -> str:
+def _apply_humanizer(text, client=None, model=None, level="Moderate", enable_refine=True, n_passes=3):
     if not text or not getattr(mh, "_HUMANIZER_AVAILABLE", False):
         return text
     try:
@@ -270,24 +563,17 @@ def _apply_humanizer(text: str, client=None, model: str = None, level: str = "Mo
     for i in range(1, n + 1):
         refine = enable_refine and client is not None and i == n
         try:
-            if hasattr(mh, "humanize_pipeline_v2"):
-                out = mh.humanize_pipeline_v2(
-                    working,
-                    client=client if refine else None,
-                    model=model if refine else None,
-                    level=level,
-                    enable_refine=refine,
-                )
-                working = out[0] if isinstance(out, tuple) else out
-            else:
-                out = mh.humanize_pipeline(
-                    working,
-                    client=client if refine else None,
-                    model=model if refine else None,
-                    level=level,
-                    enable_refine=refine,
-                )
-                working = out[0] if isinstance(out, tuple) else out
+            fn = getattr(mh, "humanize_pipeline_v2", None) or getattr(mh, "humanize_pipeline", None)
+            if not fn:
+                break
+            out = fn(
+                working,
+                client=client if refine else None,
+                model=model if refine else None,
+                level=level,
+                enable_refine=refine,
+            )
+            working = out[0] if isinstance(out, tuple) else out
         except Exception:
             break
     return working
@@ -321,12 +607,9 @@ def _load_pdf_bytes(data: bytes, name: str, as_manuscript: bool = False):
             result = mh.extract_pdf_with_structure(path, extract_images=True)
         else:
             result = {"text": "", "images": [], "captions": [], "tables_text": ""}
-            if mh.fitz:
+            if getattr(mh, "fitz", None):
                 doc = mh.fitz.open(path)
-                texts = []
-                for page in doc:
-                    texts.append(page.get_text())
-                result["text"] = "\n".join(texts)
+                result["text"] = "\n".join(page.get_text() for page in doc)
                 doc.close()
         text = result.get("text") or ""
         images = result.get("images") or []
@@ -355,89 +638,114 @@ def _load_pdf_bytes(data: bytes, name: str, as_manuscript: bool = False):
 
 
 # ---------------------------------------------------------------------------
-# SIDEBAR — full left panel (providers, dual, intensity, modes, licence)
+# SIDEBAR — settings + mode + account
 # ---------------------------------------------------------------------------
-with st.sidebar:
-    st.markdown(f"### 📘 {APP_NAME}")
-    st.caption(f"Web Edition · v{APP_VERSION}")
-    st.markdown("---")
-    st.markdown("**WORKSPACE**")
-    st.caption("Load manuscript → Select mode → Run")
+MODE_LABELS = [
+    ("Enhance Manuscript", "Manuscript"),
+    ("Peer-review Response", "Response"),
+    ("Plagiarism Check", "Plagiarism"),
+    ("Ref Style / Journal", "RefStyle"),
+    ("Deep Paraphrase", "Paraphrase"),
+    ("Research Proposal", "Proposal"),
+    ("Essay Writer", "Essay"),
+    ("ThesisWrite (PhD)", "ThesisWrite"),
+    ("Review Paper", "ReviewPaper"),
+    ("Find Related Papers", "FindPapers"),
+    ("Critical Review", "Review"),
+    ("Revise from Review", "ReviseFromReview"),
+    ("Submission Checklist", "SubmitCheck"),
+]
 
-    st.markdown("#### AI PROVIDER")
+with st.sidebar:
+    user = st.session_state.user
+    st.markdown(f"### 📘 {APP_NAME}")
+    st.caption(f"Web · v{APP_VERSION}")
+    st.markdown(f"**Signed in:** {user.get('name') or user.get('username')}")
+    ent = user.get("entitlement") or {}
+    status = ent.get("status", "trial")
+    if status == "admin":
+        st.success(ent.get("message", "Admin"))
+    elif status in ("active", "trial"):
+        st.info(ent.get("message", "Access active"))
+    else:
+        st.error(ent.get("message", "Subscription expired"))
+        st.caption("Open the **Billing** tab to renew.")
+    if st.button("Log out", use_container_width=True):
+        st.session_state.user = None
+        st.rerun()
+    st.markdown("---")
+
+    st.markdown("#### Workspace")
+    st.caption("1 Load MS · 2 Add refs · 3 Choose mode · 4 Run")
+
+    st.markdown("#### AI provider")
     providers = list(getattr(mh, "PROVIDERS", {}).keys()) or ["DeepSeek", "OpenRouter", "Ollama (Local)"]
     default_prov = getattr(mh, "PRELOADED_PROVIDER_DEFAULTS", {}).get("provider", "DeepSeek")
     if default_prov not in providers:
         default_prov = providers[0]
-    provider = st.selectbox("Provider", providers, index=providers.index(default_prov) if default_prov in providers else 0)
+    provider = st.selectbox("Provider", providers, index=providers.index(default_prov))
     prov_info = mh.PROVIDERS.get(provider, {})
-    st.caption(prov_info.get("note", ""))
-
+    st.caption(prov_info.get("note", "")[:160])
     pre_key = getattr(mh, "PRELOADED_PROVIDER_DEFAULTS", {}).get("api_key", "")
-    api_key = st.text_input("AI API Key (optional)", value=pre_key, type="password")
+    api_key = st.text_input("AI API key (optional)", value=pre_key, type="password")
     base_url = st.text_input("Base URL", value=prov_info.get("base_url") or mh.DEFAULT_BASE_URL)
     model = st.text_input("Model", value=prov_info.get("default_model") or mh.DEFAULT_MODEL)
 
-    st.markdown("#### SECOND MODEL")
-    dual_mode = st.selectbox("Dual mode", ["Primary only", "Draft + review", "Show both"], index=0)
+    st.markdown("#### Second model")
+    dual_mode = st.selectbox("Dual mode", ["Primary only", "Draft + review", "Show both"])
     sec_defaults = getattr(mh, "SECONDARY_DEFAULTS", {})
-    sec_provider = st.selectbox("Second provider", providers, index=providers.index("OpenRouter") if "OpenRouter" in providers else 0)
+    sec_provider = st.selectbox(
+        "Second provider", providers,
+        index=providers.index("OpenRouter") if "OpenRouter" in providers else 0,
+    )
     sec_key = st.text_input("Second API key", value=sec_defaults.get("api_key", ""), type="password")
     sec_base = st.text_input("Second base URL", value=sec_defaults.get("base_url", "https://openrouter.ai/api/v1"))
     sec_model = st.text_input("Second model", value=sec_defaults.get("model", "openai/gpt-4o-mini"))
 
-    st.markdown("#### REWRITE INTENSITY")
+    st.markdown("#### Rewrite intensity")
     intensity = st.radio("Intensity", ["Light", "Moderate", "Deep"], index=2, horizontal=True)
     multipass = st.checkbox("Multi-pass rewrite", value=True)
     n_passes = st.selectbox("Passes", ["2", "3", "4", "5", "6", "7", "8"], index=2)
     humanize_level = st.selectbox("Style polish", ["Light", "Moderate", "Aggressive"], index=1)
     enable_refine = st.checkbox("Extra style refine", value=True)
 
-    st.markdown("#### ADVANCED OPTIONS")
+    st.markdown("#### Advanced options")
     citation_styles = getattr(mh, "CITATION_STYLES", ["APA 7th", "Nature", "IEEE"])
     journals = getattr(mh, "JOURNAL_TEMPLATES", ["None (generic academic)"])
-    citation = st.selectbox("Citation style", citation_styles, index=citation_styles.index("Nature") if "Nature" in citation_styles else 0)
+    citation = st.selectbox("Citation style", citation_styles, index=min(6, len(citation_styles) - 1))
     journal = st.selectbox("Journal / publisher template", journals, index=0)
     grammar = st.checkbox("Strict grammar & technical fix", value=True)
     web_research = st.checkbox("Web research", value=False)
-    scholarly = st.checkbox("Scholarly search (OpenAlex / Semantic Scholar)", value=True)
-    search_providers = ["DuckDuckGo", "All free providers", "Wikipedia", "arXiv", "Crossref", "PubMed", "Tavily", "Serper", "SearXNG"]
-    search_provider = st.selectbox("Search provider", search_providers, index=0)
-    search_key = st.text_input("Search API key (Tavily/Serper)", value="", type="password")
-    web_max = st.number_input("Max web results", min_value=4, max_value=25, value=12)
-    max_ref_chars = st.number_input("Max chars per reference", min_value=8000, max_value=400000, value=400000, step=1000)
-
-    st.markdown("#### WORKING MODE")
-    mode_labels = [
-        ("Enhance Manuscript", "Manuscript"),
-        ("Peer-review Response", "Response"),
-        ("Plagiarism Check", "Plagiarism"),
-        ("Ref Style / Journal", "RefStyle"),
-        ("Deep Paraphrase", "Paraphrase"),
-        ("Research Proposal", "Proposal"),
-        ("Essay Writer", "Essay"),
-        ("ThesisWrite (PhD)", "ThesisWrite"),
-        ("Review Paper", "ReviewPaper"),
-        ("Find Related Papers", "FindPapers"),
-        ("Critical Review", "Review"),
-        ("Revise from Review", "ReviseFromReview"),
-        ("Submission Checklist", "SubmitCheck"),
+    scholarly = st.checkbox("Scholarly search (OpenAlex / S2)", value=True)
+    search_providers = [
+        "DuckDuckGo", "All free providers", "Wikipedia", "arXiv", "Crossref",
+        "PubMed", "Tavily", "Serper", "SearXNG",
     ]
+    search_provider = st.selectbox("Search provider", search_providers)
+    search_key = st.text_input("Search API key (Tavily/Serper)", type="password")
+    web_max = st.number_input("Max web results", 4, 25, 12)
+    max_ref_chars = st.number_input("Max chars / reference", 8000, 400000, 400000, 1000)
+
+    st.markdown("#### Working mode")
     mode_choice = st.radio(
         "Mode",
-        options=[m[1] for m in mode_labels],
-        format_func=lambda x: next(l for l, v in mode_labels if v == x),
+        options=[m[1] for m in MODE_LABELS],
+        format_func=lambda x: next(l for l, v in MODE_LABELS if v == x),
         index=0,
     )
-    st.session_state.last_mode = mode_choice
 
     st.markdown("---")
-    run_btn = st.button("▶  Run  ·  Enhance / Research", type="primary", use_container_width=True)
+    can_run = bool((user.get("entitlement") or {}).get("can_run", True))
+    if not can_run:
+        st.warning("Working modes locked — trial/subscription ended. See **Billing**.")
+        run_btn = False
+    else:
+        run_btn = st.button("▶  Run · Enhance / Research", type="primary", use_container_width=True)
 
 # ---------------------------------------------------------------------------
-# MAIN — tabs (carbon copy of desktop tabview)
+# MAIN TABS — full desktop set
 # ---------------------------------------------------------------------------
-tabs = st.tabs([
+tab_names = [
     "Home",
     "Original",
     "Revise (Outputs)",
@@ -454,50 +762,98 @@ tabs = st.tabs([
     "Review",
     "Submit Check",
     "AI Scanner",
+    "Billing",
+    "Account",
     "Support",
     "Help",
-])
+]
+tabs = st.tabs(tab_names)
 
 # ---- Home ----
 with tabs[0]:
     st.markdown(
         f"""
 <div class="mh-banner">
-  <div class="mh-kicker">MANUSCRIPT HUMANIZER · WEB</div>
-  <h2 style="margin:0.25rem 0 0.5rem 0;">📘 Academic writing, organised for serious work</h2>
-  <p style="color:#8b949e;margin:0;">Review manuscripts, revise for submission, find papers, check similarity, and export polished drafts — in a controlled academic voice. Full parity with the Windows desktop build.</p>
+  <div class="mh-kicker">MANUSCRIPT HUMANIZER · WEB EDITION</div>
+  <h2 style="margin:0.25rem 0 0.4rem 0;">📘 Academic writing, organised for serious work</h2>
+  <p style="color:#8b949e;margin:0;">
+    Review manuscripts, revise for submission, find papers, check similarity, write theses and proposals —
+    full parity with the Windows desktop build. Signed in as <span class="mh-stat">{user.get('username')}</span>.
+  </p>
 </div>
 """,
         unsafe_allow_html=True,
     )
-    c1, c2 = st.columns(2)
+
+    n_refs = len(st.session_state.reference_papers or [])
+    n_chars = len(st.session_state.original_text or "")
+    n_rev = len(st.session_state.revised_text or "")
+    n_img = len(st.session_state.manuscript_images or [])
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Manuscript", f"{n_chars:,} chars")
+    m2.metric("Reference PDFs", str(n_refs))
+    m3.metric("Figures loaded", str(n_img))
+    m4.metric("Last output", f"{n_rev:,} chars")
+
+    st.markdown("##### Quick actions")
+    c1, c2, c3 = st.columns(3)
     with c1:
-        st.markdown("**📄 START — Open manuscript**")
-        st.caption("Load PDF, DOCX, or TXT on the Original tab. PDF preferred when figures matter.")
-        st.markdown("**🔍 RESEARCH — Find related papers**")
-        st.caption("Match notes to OpenAlex and Semantic Scholar. See match %, add references.")
-        st.markdown("**❓ SUPPORT — Documentation**")
-        st.caption("Mode-by-mode guide on the Help tab.")
+        st.markdown(
+            """<div class="mh-card"><h4>📄 Original manuscript</h4>
+            <p>Upload PDF / DOCX / TXT on the <b>Original</b> tab. PDF preferred when figures must be retained in DOCX export.</p></div>""",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            """<div class="mh-card"><h4>📚 Reference PDF library</h4>
+            <p>Open the <b>References</b> tab to upload multiple journal PDFs. Used for citations, intro/R&amp;D depth, review papers, and plagiarism context.</p></div>""",
+            unsafe_allow_html=True,
+        )
     with c2:
-        st.markdown("**★ RECOMMENDED — Review → Revise**")
-        st.caption("Run Critical Review, then Revise from Review at Deep intensity.")
-        st.markdown("**🎓 THESIS — ThesisWrite (PhD)**")
-        st.caption("Generate a PhD-level thesis from notes; expand chapters iteratively.")
-        st.markdown("**📞 CONTACT — Support**")
-        st.caption("Demos, institutional licences — see Support tab.")
+        st.markdown(
+            """<div class="mh-card"><h4>★ Critical Review → Revise</h4>
+            <p>Run <b>Critical Review</b>, then <b>Revise from Review</b> at Deep intensity for a submission-ready rewrite.</p></div>""",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            """<div class="mh-card"><h4>🎓 ThesisWrite (PhD)</h4>
+            <p>Generate a PhD-level thesis from notes + references. Combined Results and Discussion chapter. Expand chapters iteratively.</p></div>""",
+            unsafe_allow_html=True,
+        )
+    with c3:
+        st.markdown(
+            """<div class="mh-card"><h4>🔍 Find related papers</h4>
+            <p>Match notes to OpenAlex / Semantic Scholar with match %. Add hits into the reference library workflow.</p></div>""",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            """<div class="mh-card"><h4>🛡 AI Scanner · Plagiarism</h4>
+            <p>Local + optional commercial AI-likelihood scan. Similarity check with web/scholarly sources and flagged regions.</p></div>""",
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("##### All working modes")
+    cols = st.columns(2)
+    for i, (label, value) in enumerate(MODE_LABELS):
+        with cols[i % 2]:
+            st.markdown(f"- **{label}** (`{value}`)")
+
     st.info(
-        "Modules: Enhance · Review · Revise (Outputs) · Essay · Proposal · Paraphrase · "
-        "Response · Ref Style · Plagiarism · Find Papers · Submit Check · AI Scanner · ThesisWrite"
+        "Use the **tabs across the top** for every section: Original · References · Revise (Outputs) · "
+        "Response · Ref Style · Paraphrase · Proposal · Essay · Review Paper · ThesisWrite · Find Papers · "
+        "Review · Submit Check · AI Scanner · Account · Support · Help. "
+        "Select the working mode in the **left sidebar**, then click **Run**."
     )
 
 # ---- Original ----
 with tabs[1]:
     st.subheader("Original manuscript")
-    notes = st.text_area(
+    st.caption("Load the manuscript you want to enhance, review, paraphrase, or use as context for other modes.")
+    st.session_state.enhance_notes = st.text_area(
         "Optional notes for Enhance Manuscript",
+        value=st.session_state.enhance_notes,
         height=80,
-        placeholder="Optional — strengthen gap statement; emphasize mechanism; target journal style…",
-        key="enhance_notes",
+        placeholder="e.g. Strengthen gap statement; emphasise mechanism; target Nature-style citations…",
+        key="enhance_notes_box",
     )
     up = st.file_uploader("Upload manuscript (PDF / TXT / DOCX)", type=["pdf", "txt", "docx"], key="ms_up")
     if up is not None:
@@ -514,7 +870,7 @@ with tabs[1]:
             st.session_state.original_text = text
             st.success(f"Loaded text · {len(text):,} chars")
     st.session_state.original_text = st.text_area(
-        "Manuscript text",
+        "Manuscript text (editable)",
         value=st.session_state.original_text,
         height=420,
         key="orig_box",
@@ -523,23 +879,24 @@ with tabs[1]:
 # ---- Revise (Outputs) ----
 with tabs[2]:
     st.subheader("Revise (Outputs)")
+    st.caption("All mode results appear here after you click Run in the sidebar.")
     st.session_state.revised_text = st.text_area(
-        "Revised output",
+        "Revised / generated output",
         value=st.session_state.revised_text,
         height=480,
         key="rev_box",
     )
     c1, c2, c3 = st.columns(3)
     with c1:
-        if st.button("Download TXT"):
-            st.download_button(
-                "Save revised_manuscript.txt",
-                data=st.session_state.revised_text or "",
-                file_name="revised_manuscript.txt",
-                mime="text/plain",
-            )
+        st.download_button(
+            "Download TXT",
+            data=st.session_state.revised_text or "",
+            file_name="revised_manuscript.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
     with c2:
-        if st.button("Build DOCX"):
+        if st.button("Build DOCX", use_container_width=True):
             if mh.Document is None:
                 st.error("python-docx not installed")
             else:
@@ -553,7 +910,7 @@ with tabs[2]:
                         images=list(st.session_state.get("manuscript_images") or []),
                     )
                     st.download_button(
-                        "Download DOCX",
+                        "Download DOCX file",
                         data=out_path.read_bytes(),
                         file_name="revised_manuscript.docx",
                         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -565,137 +922,191 @@ with tabs[2]:
 
 # ---- Side-by-Side ----
 with tabs[3]:
-    st.subheader("Side-by-Side")
+    st.subheader("Side-by-Side comparison")
     a, b = st.columns(2)
     with a:
         st.markdown("**Original**")
-        st.text_area("o", value=st.session_state.original_text, height=450, key="side_o", label_visibility="collapsed")
+        st.text_area("o", value=st.session_state.original_text, height=480, key="side_o", label_visibility="collapsed")
     with b:
         st.markdown("**Revise (Outputs)**")
-        st.text_area("r", value=st.session_state.revised_text, height=450, key="side_r", label_visibility="collapsed")
+        st.text_area("r", value=st.session_state.revised_text, height=480, key="side_r", label_visibility="collapsed")
 
-# ---- References ----
+# ---- References (library) ----
 with tabs[4]:
-    st.subheader("Reference papers")
-    ref_up = st.file_uploader("Add reference PDFs", type=["pdf"], accept_multiple_files=True, key="ref_up")
+    st.subheader("📚 Reference PDF library")
+    st.markdown(
+        "Upload **multiple published papers (PDF)** so the app can read text, tables, and figure captions "
+        "and use them to strengthen Introduction, Results & Discussion, citations, review papers, proposals, and essays. "
+        "Reference **images are analysed in prose only** — they are never copied into the revised manuscript."
+    )
+    ref_up = st.file_uploader(
+        "Add reference PDFs (multi-select)",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="ref_up",
+        help="Select several journal PDFs at once",
+    )
     if ref_up:
         for f in ref_up:
             try:
                 text, nimg, ncap = _load_pdf_bytes(f.read(), f.name, as_manuscript=False)
-                st.success(f"Added {f.name} · {len(text):,} chars · {nimg} fig(s)")
+                st.success(f"Added **{f.name}** · {len(text):,} chars · {nimg} fig(s) · {ncap} caption(s)")
             except Exception as e:
                 st.error(f"{f.name}: {e}")
-    if st.button("Clear all references"):
-        st.session_state.reference_papers = []
-        st.rerun()
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Clear entire reference library", type="secondary"):
+            st.session_state.reference_papers = []
+            st.rerun()
+    with c2:
+        st.metric("Papers in library", len(st.session_state.reference_papers or []))
+
     papers = st.session_state.reference_papers or []
-    st.write(f"**{len(papers)} reference(s) loaded**")
+    if not papers:
+        st.info("No reference PDFs yet. Upload above to build your library.")
     for i, p in enumerate(papers):
-        with st.expander(f"{i+1}. {p.get('filename') or p.get('title')}"):
-            st.caption(f"{len(p.get('text') or ''):,} chars · {len(p.get('images') or [])} images")
-            st.text((p.get("text") or "")[:3000])
+        with st.expander(f"{i+1}. {p.get('filename') or p.get('title')}", expanded=False):
+            st.caption(
+                f"{len(p.get('text') or ''):,} chars · "
+                f"{len(p.get('images') or [])} images · "
+                f"{len(p.get('captions') or [])} captions"
+            )
+            if st.button(f"Remove #{i+1}", key=f"rm_ref_{i}"):
+                st.session_state.reference_papers.pop(i)
+                st.rerun()
+            st.text((p.get("text") or "")[:4000])
 
 # ---- Response Letter ----
 with tabs[5]:
     st.subheader("Peer-review response letter")
+    st.caption("Paste editor and reviewer comments, load the manuscript on Original, set mode = Peer-review Response, then Run.")
     st.session_state.reviews_text = st.text_area(
-        "Paste editor + reviewer comments",
+        "Editor + reviewer comments",
         value=st.session_state.reviews_text,
-        height=220,
+        height=260,
         key="reviews_box",
     )
-    st.caption("Select mode = Peer-review Response in the sidebar, then Run.")
 
 # ---- Ref Style ----
 with tabs[6]:
     st.subheader("Reference style / journal format")
-    st.write(f"Citation style: **{citation}**")
-    st.write(f"Journal template: **{journal}**")
-    st.caption("Select mode = Ref Style / Journal, then Run to reformat the manuscript.")
+    st.write(f"**Citation style:** {citation}")
+    st.write(f"**Journal template:** {journal}")
+    st.caption("Change style/template in the sidebar Advanced options. Set mode = Ref Style / Journal, then Run.")
 
 # ---- Paraphrase ----
 with tabs[7]:
     st.subheader("Deep professional paraphrase")
-    para_notes = st.text_area("Focus notes (optional)", height=80, key="para_notes")
-    st.caption("Select mode = Deep Paraphrase, then Run. Strict human academic tone.")
+    st.session_state.para_notes = st.text_area(
+        "Focus notes (optional)",
+        value=st.session_state.para_notes,
+        height=100,
+        key="para_notes_box",
+    )
+    st.caption("Mode = Deep Paraphrase · human academic tone only.")
 
 # ---- Proposal ----
 with tabs[8]:
     st.subheader("Research proposal (grant)")
-    prop_notes = st.text_area(
+    st.session_state.prop_notes = st.text_area(
         "Aims, agency, duration, budget notes",
-        height=120,
-        key="prop_notes",
-        placeholder="Agency: …\nDuration: …\nAims: …",
+        value=st.session_state.prop_notes,
+        height=140,
+        key="prop_notes_box",
+        placeholder="Agency / call:\nDuration:\nAims:\n…",
     )
-    st.caption("Select mode = Research Proposal, then Run. Uses notes + manuscript + references.")
+    st.caption("Uses notes + manuscript + reference library. Mode = Research Proposal.")
 
 # ---- Essay ----
 with tabs[9]:
     st.subheader("Academic essay writer")
-    essay_notes = st.text_area("Essay prompt / assignment notes", height=120, key="essay_notes")
-    st.caption("Select mode = Essay Writer, then Run.")
+    st.session_state.essay_notes = st.text_area(
+        "Essay prompt / assignment brief",
+        value=st.session_state.essay_notes,
+        height=140,
+        key="essay_notes_box",
+    )
+    st.caption("Mode = Essay Writer. Enable web research if needed.")
 
 # ---- Review Paper ----
 with tabs[10]:
     st.subheader("Review paper (from journals)")
-    rp_notes = st.text_area("Review paper notes / scope", height=100, key="rp_notes")
-    st.caption("Upload journal PDFs under References. Select mode = Review Paper, then Run.")
+    st.session_state.rp_notes = st.text_area(
+        "Scope / title / structure notes",
+        value=st.session_state.rp_notes,
+        height=120,
+        key="rp_notes_box",
+    )
+    st.caption("Upload journal PDFs in **References** first. Mode = Review Paper.")
 
 # ---- ThesisWrite ----
 with tabs[11]:
     st.subheader("ThesisWrite (PhD)")
-    thesis_notes = st.text_area(
+    st.session_state.thesis_notes = st.text_area(
         "Thesis notes / instructions",
-        height=140,
-        key="thesis_notes",
-        placeholder="Title, aims, chapter focus, methods outline…",
+        value=st.session_state.thesis_notes,
+        height=150,
+        key="thesis_notes_box",
+        placeholder="Title, aims, methods outline, chapter focus…",
     )
     chapter = st.selectbox(
-        "Expand chapter (optional second step)",
-        ["", "Chapter 1 Introduction", "Chapter 2 Literature Review", "Chapter 3 Methods",
-         "Chapter 4 Results and Discussion", "Chapter 5 Conclusions"],
-        index=0,
+        "Expand chapter (optional after first full draft)",
+        [
+            "",
+            "Chapter 1 Introduction",
+            "Chapter 2 Literature Review",
+            "Chapter 3 Methods",
+            "Chapter 4 Results and Discussion",
+            "Chapter 5 Conclusions",
+        ],
     )
-    expand_notes = st.text_area("Expansion instructions", height=80, key="thesis_expand_notes")
-    st.caption("Select mode = ThesisWrite (PhD), then Run. Combined Results and Discussion chapter.")
+    st.session_state.thesis_expand_notes = st.text_area(
+        "Expansion instructions",
+        value=st.session_state.thesis_expand_notes,
+        height=80,
+        key="thesis_expand_box",
+    )
+    st.caption("Mode = ThesisWrite (PhD). Chapter 4 is combined Results and Discussion.")
 
 # ---- Find Papers ----
 with tabs[12]:
     st.subheader("Find related papers")
-    fp_notes = st.text_area(
+    st.session_state.fp_notes = st.text_area(
         "Research topic / notes / keywords",
-        height=100,
-        key="fp_notes",
-        placeholder="Title / keywords / topic…",
+        value=st.session_state.fp_notes,
+        height=120,
+        key="fp_notes_box",
+        placeholder="Title / keywords / abstract-like notes…",
     )
     prefer_oa = st.checkbox("Prefer open access", value=True)
     max_results = st.slider("Max results", 10, 100, 50)
-    st.caption("Select mode = Find Related Papers, then Run.")
+    st.caption("Mode = Find Related Papers · OpenAlex + Semantic Scholar with match %.")
 
 # ---- Review ----
 with tabs[13]:
     st.subheader("Critical review report")
-    st.caption("Select mode = Critical Review, then Run. Output appears under Revise (Outputs).")
+    st.caption(
+        "Mode = Critical Review. Produces a professor-level peer-review report of the loaded manuscript. "
+        "Then switch mode to **Revise from Review** to apply it."
+    )
+    st.info("Output is written to the **Revise (Outputs)** tab after Run.")
 
 # ---- Submit Check ----
 with tabs[14]:
     st.subheader("Submission checklist")
-    st.write(f"Journal template: **{journal}**")
-    st.caption("Select mode = Submission Checklist, then Run.")
+    st.write(f"Journal template: **{journal}** · Citation: **{citation}**")
+    st.caption("Mode = Submission Checklist.")
 
 # ---- AI Scanner ----
 with tabs[15]:
-    st.subheader("AI Scanner — local + ZeroGPT / Sapling / Copyleaks")
+    st.subheader("AI Scanner")
+    st.caption("Local heuristics + optional LLM review + commercial detectors when keys are configured.")
     scan_src = st.radio("Source", ["Revised", "Original", "Pasted"], horizontal=True)
     pasted = st.text_area("Paste text (optional)", height=100, key="scan_paste")
     c1, c2, c3 = st.columns(3)
-    with c1:
-        do_local = st.button("Local scan")
-    with c2:
-        do_llm = st.button("AI-powered scan")
-    with c3:
-        do_comm = st.button("Commercial scan")
+    do_local = c1.button("Local scan", use_container_width=True)
+    do_llm = c2.button("AI-powered scan", use_container_width=True)
+    do_comm = c3.button("Commercial scan", use_container_width=True)
 
     def _scan_text():
         if scan_src == "Revised":
@@ -723,14 +1134,18 @@ with tabs[15]:
                         "Give Low/Medium/High/Very high with a 0–100 score, main reasons, "
                         "flagged passages, and caveats. Not proof of authorship.\n\nTEXT:\n" + sample
                     )
-                    llm_part = _chat(client, model, "You are a careful academic integrity analyst.", prompt, temperature=0.3, max_tokens=1500)
+                    llm_part = _chat(
+                        client, model,
+                        "You are a careful academic integrity analyst.",
+                        prompt, temperature=0.3, max_tokens=1500,
+                    )
                     report += "\n\n" + "=" * 50 + "\nAI-ASSISTED ANALYSIS\n" + "=" * 50 + "\n\n" + llm_part
                 except Exception as e:
                     report += f"\n\nAI-powered analysis failed: {e}"
             if do_comm:
                 try:
                     if hasattr(mh, "run_commercial_ai_scans"):
-                        report += mh.run_commercial_ai_scans(content)
+                        report += "\n\n" + str(mh.run_commercial_ai_scans(content))
                     else:
                         report += "\n\nCommercial scanners not available in this build."
                 except Exception as e:
@@ -738,15 +1153,132 @@ with tabs[15]:
             st.session_state.ai_scan_report = report
     st.text_area("Scan report", value=st.session_state.ai_scan_report, height=400, key="scan_rep")
 
-# ---- Support ----
+# ---- Billing ----
 with tabs[16]:
-    st.subheader("Support — demos, licences, and help")
+    st.subheader("Billing & subscription")
+    ent = user.get("entitlement") or {}
+    st.markdown(f"**Status:** {ent.get('message', '—')}")
+    st.markdown("##### Plans")
+    for key in ("trial", "pro", "institutional"):
+        p = SUBSCRIPTION_PLANS[key]
+        st.markdown(f"- **{p['label']}** — {p['price']}  \n  {p['desc']}")
+
+    links = _payment_links()
+    st.markdown("##### Pay online")
+    st.caption(
+        "Recommended for Nigeria/Africa: **Paystack**. International cards: **Stripe**. "
+        "Create Payment Links in your dashboard, then set them as environment variables on Render."
+    )
+    cols = st.columns(2)
+    with cols[0]:
+        st.markdown("**Paystack**")
+        if links["paystack_pro"]:
+            st.link_button("Pay Pro (Paystack)", links["paystack_pro"], use_container_width=True)
+        else:
+            st.info("Set env `MH_PAYSTACK_PRO_LINK` to your Paystack Payment Link.")
+        if links["paystack_inst"]:
+            st.link_button("Pay Institutional (Paystack)", links["paystack_inst"], use_container_width=True)
+    with cols[1]:
+        st.markdown("**Stripe**")
+        if links["stripe_pro"]:
+            st.link_button("Pay Pro (Stripe)", links["stripe_pro"], use_container_width=True)
+        else:
+            st.info("Set env `MH_STRIPE_PRO_LINK` to your Stripe Payment Link.")
+        if links["stripe_inst"]:
+            st.link_button("Pay Institutional (Stripe)", links["stripe_inst"], use_container_width=True)
+
+    st.markdown("##### After payment")
+    st.markdown(
+        f"1. Complete payment with the link above.  \n"
+        f"2. Email proof / reference to **{links['contact_email']}** or WhatsApp **{links['contact_phone']}** "
+        f"with your **username**.  \n"
+        f"3. Admin activates your plan (or use the verification box below if enabled)."
+    )
+
+    with st.form("manual_ref_form"):
+        st.caption("Optional: paste Paystack/Stripe reference for admin review")
+        pref = st.text_input("Payment reference")
+        note = st.text_input("Note (optional)")
+        sub_ref = st.form_submit_button("Submit reference")
+    if sub_ref and pref.strip():
+        users = _load_users()
+        rec = users.get(user["username"]) or {}
+        rec["pending_payment_ref"] = pref.strip()[:120]
+        rec["pending_payment_note"] = (note or "")[:200]
+        rec["pending_payment_at"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        users[user["username"]] = rec
+        _save_users(users)
+        st.success("Reference saved. We will activate your plan after confirmation.")
+
+    # Admin tools
+    if (user.get("role") or "").lower() == "admin":
+        st.markdown("---")
+        st.markdown("##### Admin — activate subscriber")
+        users = _load_users()
+        pending = [
+            (uname, r) for uname, r in users.items()
+            if r.get("pending_payment_ref")
+        ]
+        if pending:
+            st.write("Pending payment references:")
+            for uname, r in pending:
+                st.caption(f"{uname}: {r.get('pending_payment_ref')} — {r.get('pending_payment_note', '')}")
+        with st.form("admin_activate"):
+            target = st.text_input("Username to activate")
+            plan = st.selectbox("Plan", ["pro", "institutional"])
+            days = st.number_input("Days valid", min_value=1, max_value=3660, value=30)
+            act_note = st.text_input("Note", value="manual activation")
+            go = st.form_submit_button("Activate subscription")
+        if go and target.strip():
+            ok = _activate_subscription(target.strip().lower(), plan, int(days), act_note)
+            if ok:
+                users = _load_users()
+                if target.strip().lower() in users:
+                    users[target.strip().lower()].pop("pending_payment_ref", None)
+                    _save_users(users)
+                st.success(f"Activated {target} → {plan} for {days} days.")
+            else:
+                st.error("User not found.")
+
+# ---- Account ----
+with tabs[17]:
+    st.subheader("Account")
+    st.write(f"**Username:** {user.get('username')}")
+    st.write(f"**Name:** {user.get('name')}")
+    st.write(f"**Email:** {user.get('email') or '—'}")
+    st.write(f"**Role:** {user.get('role')}")
+    st.write(f"**Plan:** {user.get('plan') or '—'}")
+    st.write(f"**Access:** {(user.get('entitlement') or {}).get('message', '—')}")
+    st.markdown("##### Change password")
+    with st.form("pw_form"):
+        old_p = st.text_input("Current password", type="password")
+        new_p = st.text_input("New password (min 6)", type="password")
+        new_p2 = st.text_input("Confirm new password", type="password")
+        save_pw = st.form_submit_button("Update password")
+    if save_pw:
+        users = _load_users()
+        rec = users.get(user["username"])
+        if not rec or not _verify_password(old_p or "", rec.get("password", "")):
+            st.error("Current password incorrect.")
+        elif len(new_p or "") < 6:
+            st.error("New password too short.")
+        elif new_p != new_p2:
+            st.error("New passwords do not match.")
+        else:
+            rec["password"] = _hash_password(new_p)
+            users[user["username"]] = rec
+            _save_users(users)
+            st.success("Password updated.")
+
+# ---- Support ----
+with tabs[18]:
+    st.subheader("Support — demos, licences, help")
     st.markdown(
         """
 **Barkingwood Integrated Ltd (BIL)**
 
-- Email: barkingwoodintegratedltd@gmail.com  
-- Phone / WhatsApp: +2347086394285 | 07086394285 | 07080978517  
+- **Email:** barkingwoodintegratedltd@gmail.com  
+- **Phone / WhatsApp:** +2347086394285 · 07086394285 · 07080978517  
 - Contact for demos, institutional licences, and support  
 
 Powered by Barkingwood Integrated Ltd (BIL) · © 2026 Barkingwood Integrated Ltd. All rights reserved.
@@ -754,10 +1286,15 @@ Powered by Barkingwood Integrated Ltd (BIL) · © 2026 Barkingwood Integrated Lt
     )
 
 # ---- Help ----
-with tabs[17]:
+with tabs[19]:
     st.subheader("Help / User guide")
     guide = getattr(mh, "HELP_GUIDE", None)
     if isinstance(guide, dict):
+        qs = guide.get("quick_start") or []
+        if qs:
+            st.markdown("##### Quick start")
+            for line in qs:
+                st.markdown(f"- {line}")
         for section in guide.get("modes", []) or []:
             with st.expander(section.get("name", "Mode")):
                 st.write(section.get("how", ""))
@@ -769,18 +1306,18 @@ with tabs[17]:
     else:
         st.markdown(
             """
-1. Upload your manuscript on **Original** (PDF preferred for figures).  
-2. Add reference PDFs on **References**.  
-3. Choose a **Working mode** in the sidebar.  
-4. Set provider, intensity, dual-model, and humanizer options.  
-5. Click **Run**. Results appear under **Revise (Outputs)**.  
-6. Use **AI Scanner** for local / commercial AI-likelihood reports.  
+1. **Original** — upload manuscript (PDF preferred for figures).  
+2. **References** — upload multiple reference PDFs (library).  
+3. Choose a **Working mode** in the left sidebar.  
+4. Set provider, intensity, dual-model, humanizer options.  
+5. Click **Run**. Results → **Revise (Outputs)**.  
+6. **AI Scanner** / **Plagiarism Check** for integrity tools.  
 7. Export TXT or DOCX (original figures retained when loaded from PDF).
 """
         )
 
 # ---------------------------------------------------------------------------
-# RUN — dispatch selected mode
+# RUN dispatcher
 # ---------------------------------------------------------------------------
 def _build_system_prompt(mode: str) -> str:
     base = getattr(mh, "SYSTEM_PROMPT", "You are a senior academic editor.")
@@ -792,14 +1329,13 @@ def _build_system_prompt(mode: str) -> str:
             system += mh.build_humanization_prompt_addendum(humanize_level)
         except Exception:
             pass
-    # Mode-specific system prompts
     mode_systems = {
         "Response": getattr(mh, "RESPONSE_LETTER_SYSTEM", base),
         "Paraphrase": getattr(mh, "PARAPHRASE_SYSTEM", base),
         "Proposal": getattr(mh, "PROPOSAL_SYSTEM", base),
         "Essay": getattr(mh, "ESSAY_SYSTEM", base),
         "ThesisWrite": getattr(mh, "THESIS_SYSTEM", base),
-        "ReviewPaper": getattr(mh, "REVIEW_PAPER_SYSTEM", base) if hasattr(mh, "REVIEW_PAPER_SYSTEM") else base,
+        "ReviewPaper": getattr(mh, "REVIEW_PAPER_SYSTEM", getattr(mh, "SYSTEM_PROMPT", base)),
         "Review": getattr(mh, "REVIEW_SYSTEM", base),
         "ReviseFromReview": getattr(mh, "REVISE_FROM_REVIEW_SYSTEM", base),
         "RefStyle": getattr(mh, "REFERENCE_FORMAT_SYSTEM", base),
@@ -819,25 +1355,28 @@ def _run_mode(mode: str):
     original = st.session_state.original_text or ""
     refs = st.session_state.reference_papers or []
 
-    # Free-mode helpers that do not need LLM
     if mode == "Plagiarism":
-        log.append("Running plagiarism / similarity scan…")
-        report = mh.analyze_plagiarism(
-            original,
-            refs,
-            ngram_n=8,
-            web_scan=True,
-            scholarly_scan=scholarly,
-            search_provider=search_provider,
-            search_api_key=search_key,
-            searxng_url="",
-        )
-        text = mh.format_plagiarism_report(report) if hasattr(mh, "format_plagiarism_report") else str(report)
+        log.append("Plagiarism / similarity scan…")
+        try:
+            report = mh.analyze_plagiarism(
+                original,
+                refs,
+                ngram_n=8,
+                web_scan=True,
+                scholarly_scan=scholarly,
+                search_provider=search_provider,
+                search_api_key=search_key,
+                searxng_url="",
+            )
+            text = mh.format_plagiarism_report(report) if hasattr(mh, "format_plagiarism_report") else str(report)
+        except TypeError:
+            report = mh.analyze_plagiarism(original, refs)
+            text = mh.format_plagiarism_report(report) if hasattr(mh, "format_plagiarism_report") else str(report)
         return _sanitize(text), log
 
     if mode == "FindPapers":
         topic = (st.session_state.get("fp_notes") or original or "")[:2000]
-        log.append("Searching OpenAlex + Semantic Scholar…")
+        log.append("Searching related papers…")
         if hasattr(mh, "search_related_papers"):
             report = mh.search_related_papers(topic, max_results=max_results, prefer_oa=prefer_oa)
         else:
@@ -845,15 +1384,16 @@ def _run_mode(mode: str):
         return _sanitize(str(report)), log
 
     if mode == "SubmitCheck":
-        log.append("Building submission checklist…")
+        log.append("Submission checklist…")
         if hasattr(mh, "generate_submission_checklist"):
             report = mh.generate_submission_checklist(original, journal, citation)
         else:
-            report = f"Submission checklist for {journal}\nCitation style: {citation}\n\nVerify author guidelines on the journal site."
+            report = (
+                f"Submission checklist for {journal}\nCitation style: {citation}\n\n"
+                "Verify author guidelines on the journal site before submission."
+            )
         return _sanitize(str(report)), log
 
-    # LLM required
-    needs_key = True
     no_key = provider == "Ollama (Local)" or "ollama" in (base_url or "").lower()
     if not api_key and not no_key:
         return (
@@ -895,15 +1435,13 @@ def _run_mode(mode: str):
             parts.append(f"[Web research failed: {e}]")
 
     if refs:
-        parts.append("=== REFERENCE PAPERS ===")
+        parts.append("=== REFERENCE PAPERS (LIBRARY) ===")
         for i, p in enumerate(refs[:12], 1):
             body = (p.get("text") or "")[: int(max_ref_chars)]
             parts.append(f"--- REF {i}: {p.get('filename')} ---\n{body}")
 
-    # Mode-specific user payload
     if mode == "Manuscript":
-        parts.append("=== ORIGINAL MANUSCRIPT ===")
-        parts.append(original)
+        parts.append("=== ORIGINAL MANUSCRIPT ===\n" + original)
         enh = st.session_state.get("enhance_notes") or ""
         if enh.strip():
             parts.append("=== AUTHOR NOTES ===\n" + enh)
@@ -931,6 +1469,9 @@ def _run_mode(mode: str):
         parts.append("Write a complete academic essay.")
     elif mode == "ThesisWrite":
         parts.append("Thesis notes:\n" + (st.session_state.get("thesis_notes") or ""))
+        exp = st.session_state.get("thesis_expand_notes") or ""
+        if chapter:
+            parts.append(f"Focus expansion on: {chapter}\n{exp}")
         parts.append("Manuscript / data context:\n" + original[:150000])
         parts.append(
             "Produce a complete PhD-level thesis. Chapter 4 must be combined Results and Discussion. "
@@ -958,13 +1499,11 @@ def _run_mode(mode: str):
     try:
         out = _dual_chat(
             client, model, system, user_content,
-            dual_mode, sec_client, sec_model,
-            temperature=0.42,
+            dual_mode, sec_client, sec_model, temperature=0.42,
         )
     except Exception as e:
         return f"LLM error: {e}\n\n{traceback.format_exc()}", log
 
-    # Multi-pass LLM polish
     if multipass and out and len(out) > 200 and mode in (
         "Manuscript", "Paraphrase", "ThesisWrite", "ReviewPaper", "Essay", "Proposal", "ReviseFromReview"
     ):
@@ -988,7 +1527,10 @@ def _run_mode(mode: str):
                 break
 
     log.append("Humanizer engine…")
-    out = _apply_humanizer(out, client=client, model=model, level=humanize_level, enable_refine=enable_refine, n_passes=int(n_passes))
+    out = _apply_humanizer(
+        out, client=client, model=model, level=humanize_level,
+        enable_refine=enable_refine, n_passes=int(n_passes),
+    )
     out = _preserve_figures(out)
     out = _sanitize(out)
     log.append("Done.")
@@ -1001,7 +1543,7 @@ if run_btn:
             result, log = _run_mode(mode_choice)
             st.session_state.revised_text = result
             st.session_state.processing_log = "\n".join(log)
-            st.success("Finished — see **Revise (Outputs)** tab.")
+            st.success("Finished — open the **Revise (Outputs)** tab.")
             st.rerun()
         except Exception as e:
             st.error(f"Failed: {e}")
@@ -1012,6 +1554,7 @@ if st.session_state.processing_log:
         st.text(st.session_state.processing_log)
 
 st.markdown(
-    f'<p class="mh-footer">Manuscript Humanizer {APP_VERSION} · Powered by Barkingwood Integrated Ltd (BIL) · © 2026 Barkingwood Integrated Ltd. All rights reserved.</p>',
+    f'<p class="mh-footer">Manuscript Humanizer {APP_VERSION} · Powered by Barkingwood Integrated Ltd (BIL) · '
+    f'© 2026 Barkingwood Integrated Ltd. All rights reserved.</p>',
     unsafe_allow_html=True,
 )
