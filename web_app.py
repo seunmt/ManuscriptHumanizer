@@ -32,11 +32,104 @@ if _env.is_file():
             k, _, v = line.partition("=")
             os.environ.setdefault(k.strip(), v.strip())
 
+# ---------------------------------------------------------------------------
+# Headless stubs — customtkinter/tkinter are desktop-only and are NOT installed
+# on Render. Stub them before importing manuscript_humanizer so the shared
+# backend loads cleanly for Streamlit.
+# ---------------------------------------------------------------------------
+def _install_gui_stubs():
+    import types
+
+    if "customtkinter" not in sys.modules:
+        try:
+            import customtkinter  # noqa: F401
+        except Exception:
+            ctk = types.ModuleType("customtkinter")
+
+            class _Dummy:
+                def __init__(self, *a, **k):
+                    pass
+
+                def __call__(self, *a, **k):
+                    return self
+
+                def __getattr__(self, name):
+                    return _Dummy()
+
+                def grid(self, *a, **k):
+                    return None
+
+                def pack(self, *a, **k):
+                    return None
+
+                def configure(self, *a, **k):
+                    return None
+
+                def get(self, *a, **k):
+                    return ""
+
+                def set(self, *a, **k):
+                    return None
+
+                def insert(self, *a, **k):
+                    return None
+
+                def delete(self, *a, **k):
+                    return None
+
+                def bind(self, *a, **k):
+                    return None
+
+            ctk.CTk = _Dummy
+            ctk.CTkFrame = _Dummy
+            ctk.CTkLabel = _Dummy
+            ctk.CTkButton = _Dummy
+            ctk.CTkEntry = _Dummy
+            ctk.CTkTextbox = _Dummy
+            ctk.CTkOptionMenu = _Dummy
+            ctk.CTkCheckBox = _Dummy
+            ctk.CTkRadioButton = _Dummy
+            ctk.CTkScrollableFrame = _Dummy
+            ctk.CTkTabview = _Dummy
+            ctk.CTkFont = lambda *a, **k: None
+            ctk.StringVar = lambda *a, **k: types.SimpleNamespace(get=lambda: "", set=lambda *a, **k: None)
+            ctk.BooleanVar = lambda *a, **k: types.SimpleNamespace(get=lambda: False, set=lambda *a, **k: None)
+            ctk.IntVar = lambda *a, **k: types.SimpleNamespace(get=lambda: 0, set=lambda *a, **k: None)
+            ctk.set_appearance_mode = lambda *a, **k: None
+            ctk.set_default_color_theme = lambda *a, **k: None
+            sys.modules["customtkinter"] = ctk
+
+    if "tkinter" not in sys.modules:
+        try:
+            import tkinter  # noqa: F401
+        except Exception:
+            tk = types.ModuleType("tkinter")
+            tk.filedialog = types.SimpleNamespace(
+                askopenfilename=lambda *a, **k: "",
+                asksaveasfilename=lambda *a, **k: "",
+                askopenfilenames=lambda *a, **k: (),
+            )
+            tk.messagebox = types.SimpleNamespace(
+                showinfo=lambda *a, **k: None,
+                showerror=lambda *a, **k: None,
+                showwarning=lambda *a, **k: None,
+                askyesno=lambda *a, **k: False,
+            )
+            tk.StringVar = lambda *a, **k: types.SimpleNamespace(get=lambda: "", set=lambda *a, **k: None)
+            tk.BooleanVar = lambda *a, **k: types.SimpleNamespace(get=lambda: False, set=lambda *a, **k: None)
+            sys.modules["tkinter"] = tk
+            sys.modules["tkinter.filedialog"] = tk.filedialog
+            sys.modules["tkinter.messagebox"] = tk.messagebox
+
+
+_install_gui_stubs()
+
 try:
     import manuscript_humanizer as mh
 except Exception as e:
     st.set_page_config(page_title="Manuscript Humanizer", layout="wide")
     st.error(f"Could not import manuscript_humanizer.py: {e}")
+    st.code(traceback.format_exc())
     st.stop()
 
 try:

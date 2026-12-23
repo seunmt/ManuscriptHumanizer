@@ -21,8 +21,17 @@ if _env.is_file():
             k, _, v = line.partition("=")
             os.environ.setdefault(k.strip(), v.strip())
 
-import customtkinter as ctk
-from tkinter import filedialog, messagebox
+# GUI toolkit is optional so the same module can power the Streamlit web build on Render.
+try:
+    import customtkinter as ctk
+    from tkinter import filedialog, messagebox
+    _GUI_AVAILABLE = True
+except BaseException:
+    # Headless / Render / Streamlit — no desktop GUI toolkit
+    ctk = None
+    filedialog = None
+    messagebox = None
+    _GUI_AVAILABLE = False
 import threading
 import subprocess
 import sys
