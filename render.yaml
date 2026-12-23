@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: manuscript-humanizer
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run web_app.py --server.port=$PORT --server.address=0.0.0.0 --server.headless=true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: STREAMLIT_SERVER_HEADLESS
+        value: "true"
+      # Optional — set real values in the Render dashboard (do not commit secrets):
+      # - key: DEEPSEEK_API_KEY
+      #   sync: false
+      # - key: OPENROUTER_API_KEY
+      #   sync: false
+      # - key: ZEROGPT_API_KEY
+      #   sync: false
+      # - key: SAPLING_API_KEY
+      #   sync: false
+      # - key: COPLEAKS_API_KEY
+      #   sync: false
+      # - key: COPLEAKS_EMAIL
+      #   sync: false
