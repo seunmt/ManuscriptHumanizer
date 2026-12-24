@@ -1,1 +1,1 @@
-web: streamlit run web_app.py --server.port=$PORT --server.address=0.0.0.0 --server.headless=true
+web: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 300
